@@ -1,4 +1,4 @@
-﻿"""
+"""
 Hybrid Semantic Cache — Query Classifier Service
 ===============================================
 Classifies incoming queries as PERSONAL or GENERAL before they reach the cache.
@@ -21,6 +21,7 @@ Endpoints:
   GET  /health               → service health check
 """
 
+import os
 import re
 import time
 import torch
@@ -67,33 +68,48 @@ NLI_HYPOTHESIS = (
 
 # Threshold: if P(personal) exceeds this → classify as PERSONAL
 # Lower = more aggressive filtering (fewer false negatives, more false positives)
-NLI_PERSONAL_THRESHOLD = 0.60
+NLI_PERSONAL_THRESHOLD = float(os.getenv("NLI_PERSONAL_THRESHOLD", "0.72"))
 
 # ---------------------------------------------------------------------------
 # Heuristic Classifier
 # ---------------------------------------------------------------------------
 
-# Nouns that, when paired with "my/mine/our", signal user-specific data
+# Nouns that, when paired with "my/mine/our", signal user-specific private data.
+# Generic hardware/app nouns ("phone", "photos", "messages", "notifications",
+# "chat", "files", "data") are intentionally excluded so general support queries
+# like "my phone won't update" remain cacheable; compound PII phrases like
+# "my phone number" are caught by _COMPOUND_PERSONAL_PATTERNS below.
 PERSONAL_NOUNS = {
-    # Financial
+    # Financial / Billing
     "account", "balance", "transaction", "transactions", "invoice", "bill",
     "bills", "salary", "payment", "payments", "subscription", "card",
     "statement", "loan", "mortgage", "tax", "taxes",
-    "refund", "expense", "expenses",
+    "refund", "expense", "expenses", "receipt",
     # Identity / Contact
-    "name", "email", "address", "phone", "number", "password", "pin",
-    "profile", "id", "ssn", "identity", "username", "login",
-    # Schedules / Events
+    "name", "email", "address", "password", "pin", "passcode",
+    "profile", "ssn", "identity", "username", "login", "serial", "imei",
+    # Schedules / Orders / Support Cases
     "order", "orders", "booking", "appointment", "appointments",
     "schedule", "calendar", "reservation", "reservations", "delivery",
-    # Personal files / data
-    "file", "files", "photo", "photos", "document", "documents",
-    "data", "record", "records", "history", "report", "reports",
-    "prescription", "medical", "insurance",
-    # Relationships / comms
-    "message", "messages", "chat", "notification", "inbox",
-    "contact", "contacts",
+    "shipment", "tracking", "repair", "replacement", "warranty", "claim",
+    "case", "ticket",
+    # Sensitive records
+    "prescription", "medical", "insurance", "record", "records",
+    "contacts",
 }
+
+# Compound personal/PII phrases (e.g. "my phone number", "my apple id")
+_COMPOUND_PERSONAL_PATTERNS = [
+    re.compile(p, re.IGNORECASE)
+    for p in (
+        r"\b(?:my|mine|our)\s+(?:phone\s+number|cell\s+number|mobile\s+number|serial\s+number)\b",
+        r"\b(?:my|mine|our)\s+(?:apple\s*id|icloud\s+account|bank\s+account|credit\s+card|debit\s+card)\b",
+        r"\b(?:my|mine|our)\s+(?:order\s+number|case\s+number|repair\s+status|account\s+status|billing\s+history)\b",
+        r"\b(?:double\s+charged|unauthorized\s+charge|overcharged|charged\s+twice)\b",
+        r"\b(?:haven'?t\s+got(?:ten)?\s+a\s+replacement|still\s+waiting\s+(?:for|on)\s+(?:my|a)\s+(?:refund|replacement|order|repair))\b",
+        r"\b(?:locked\s+out\s+of\s+my|disabled\s+my\s+(?:account|apple\s*id)|can'?t\s+access\s+my\s+(?:account|icloud|apple\s*id))\b",
+    )
+]
 
 # Action phrases that inherently require user identity, regardless of nouns
 PERSONAL_ACTION_PATTERNS = [
@@ -139,7 +155,9 @@ _PII_PATTERNS = [
     re.compile(r"\b\d{3}[-.\s]?\d{2}[-.\s]?\d{4}\b"),                     # SSN
     re.compile(r"\b\d{4}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4}\b"),            # credit card
     re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b"),   # email
-    re.compile(r"\b(\+\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b"),  # phone
+    re.compile(r"\b(\+\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b"),  # phone number
+    re.compile(r"\b(?:spent|charged|billed|paid|owed|refund(?:ed)?)\s+(?:me\s+)?\$\s?\d+(?:[.,]\d{2})?\b", re.IGNORECASE),  # transaction amount
+    re.compile(r"\b(?:order|case|repair|ticket|tracking)\s*(?:#|number|id)?\s*[:#]?\s*[A-Z0-9-]{5,}\b", re.IGNORECASE),      # reference ID
 ]
 
 
@@ -151,16 +169,26 @@ def heuristic_classify(query: str) -> dict:
     t0 = time.perf_counter()
     q  = query.strip()
 
-    # 1. PII pattern check
+    # 1. Direct PII / transaction pattern check
     for pattern in _PII_PATTERNS:
         if pattern.search(q):
             return {
                 "label": "PERSONAL",
-                "reason": "PII pattern detected (email / phone / card / SSN)",
+                "reason": "PII / transaction pattern detected (email / phone / card / SSN / amount / order ID)",
                 "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
             }
 
-    # 2. Personal action phrases
+    # 2. Compound personal / account phrases
+    for pattern in _COMPOUND_PERSONAL_PATTERNS:
+        m = pattern.search(q)
+        if m:
+            return {
+                "label": "PERSONAL",
+                "reason": f"Compound personal phrase matched: '{m.group()}'",
+                "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
+            }
+
+    # 3. Personal action phrases
     for pattern in _compiled_actions:
         m = pattern.search(q)
         if m:
@@ -170,7 +198,7 @@ def heuristic_classify(query: str) -> dict:
                 "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
             }
 
-    # 3. "my / our" + personal noun
+    # 4. "my / our" + personal noun
     m = _MY_NOUN_RE.search(q)
     if m:
         return {
@@ -190,29 +218,30 @@ def heuristic_classify(query: str) -> dict:
 # NLI Classifier
 # ---------------------------------------------------------------------------
 
+_NLI_PERSONAL_LABEL = "about the speaker's own private account, billing, order, or personal identity"
+_NLI_GENERAL_LABEL  = "about general product troubleshooting, how-to help, or general knowledge"
+
+
 def nli_classify(query: str) -> dict:
     """
-    Zero-shot NLI classifier.
-    Uses descriptive candidate labels so the model can reason about
-    what "personal" and "general" actually mean — not just the words.
+    Zero-shot NLI classifier tuned to distinguish private user account queries
+    from general product troubleshooting and general knowledge.
     Returns dict with keys: label, confidence, scores, latency_ms
     """
     t0 = time.perf_counter()
 
     result = nli_classifier(
         query,
-        # Shorter, direct labels — avoids the model pattern-matching on long
-        # descriptive phrases and triggering on first-person phrasing like "i want".
         candidate_labels=[
-            "about the speaker's own private account data",
-            "about general world knowledge",
+            _NLI_PERSONAL_LABEL,
+            _NLI_GENERAL_LABEL,
         ],
         hypothesis_template="This question is {}.",
     )
 
     scores = dict(zip(result["labels"], result["scores"]))
-    personal_score = scores.get("about the speaker's own private account data", 0.0)
-    general_score  = scores.get("about general world knowledge",                 0.0)
+    personal_score = scores.get(_NLI_PERSONAL_LABEL, 0.0)
+    general_score  = scores.get(_NLI_GENERAL_LABEL,  0.0)
 
     label = "PERSONAL" if personal_score >= NLI_PERSONAL_THRESHOLD else "GENERAL"
 
